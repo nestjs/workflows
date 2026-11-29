@@ -53,6 +53,26 @@ describe('backoffDelay()', () => {
     expect([1, 2, 10].map((attempt) => backoffDelay(fixed, attempt))).toEqual([750, 750, 750]);
   });
 
+  it("waits a whole number of milliseconds with 'none' jitter when the factor is not a whole number", () => {
+    const growing = {
+      delay: 1_000,
+      factor: 1.5,
+      maxDelay: 300_000,
+      jitter: 'none' as const,
+    };
+    expect(
+      [1, 2, 3, 4, 5].map((attempt) => backoffDelay(growing, attempt)),
+    ).toEqual([1_000, 1_500, 2_250, 3_375, 5_062]);
+
+    const shrinking = {
+      delay: 1,
+      factor: 0.5,
+      maxDelay: 300_000,
+      jitter: 'none' as const,
+    };
+    expect(backoffDelay(shrinking, 2)).toBe(0);
+  });
+
   it("randomizes a wait with 'full' jitter from 0 to all of it, and with 'equal' from half of it to all of it", () => {
     const wait = { delay: 1_000, factor: 2, maxDelay: 300_000 };
     expect(backoffDelay({ ...wait, jitter: 'full' }, 2, () => 0)).toBe(0);
@@ -93,6 +113,16 @@ describe('nextRetry()', () => {
     expect(nextRetry(policy, 3, new Error('timeout'))).toEqual({ retry: true, delay: 30 });
     expect(nextRetry(policy, 1, new Error('card declined'))).toEqual({ retry: false, reason: 'refused' });
     expect(asked).toEqual([['slow down', 2], ['timeout', 3], ['card declined', 1]]);
+  });
+
+  it('waits a whole number of milliseconds when the backoff function returns a fraction', () => {
+    expect(
+      nextRetry(
+        resolveRetry({ attempts: 3, backoff: () => 1_234.7 }),
+        1,
+        new Error('ECONNRESET'),
+      ),
+    ).toEqual({ retry: true, delay: 1_234 });
   });
 
   it('gives up, with what it threw, when retryIf or the backoff function throws; not once the attempts are spent', () => {

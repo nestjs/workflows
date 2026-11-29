@@ -255,6 +255,24 @@ describe('retry options', () => {
     expect(log.map((entry) => entry.at - t0)).toEqual([0, 10_000, 20_000, 30_000]);
   });
 
+  it('waits a whole number of milliseconds when the backoff factor is not a whole number', async () => {
+    failures.until = 3;
+    const Growing = flaky({
+      attempts: 3,
+      backoff: { delay: 1_001, factor: 1.5 },
+    });
+    const node = await start([Growing]);
+    const t0 = clock.now();
+    await node.client.start(Growing, undefined, { id: 'g' });
+
+    expect(await runToEnd(node, 'g')).toMatchObject({
+      status: 'completed',
+      output: 'ok',
+    });
+    // 1_001 ms, then 1_501.5 ms rounded down.
+    expect(log.map((entry) => entry.at - t0)).toEqual([0, 1_001, 2_502]);
+  });
+
   it('calls a backoff function and retryIf with the attempt that just failed', async () => {
     const seen: Array<[string, number]> = [];
     failures.until = 3;

@@ -65,8 +65,8 @@ export function resolveRetry(retry: number | false | RetrySettings | undefined, 
 
 /**
  * The wait (ms) after the failed `attempt` (1-based): `delay * factor^(attempt - 1)`, capped at `maxDelay`, then
- * randomized by `jitter` (`'full'`: from 0 to the wait, `'equal'`: from half of it to all of it). `random` returns a
- * number in `[0, 1)`, as `Math.random()` (the default) does.
+ * randomized by `jitter` (`'full'`: from 0 to the wait, `'equal'`: from half of it to all of it), and rounded down to
+ * a whole millisecond. `random` returns a number in `[0, 1)`, as `Math.random()` (the default) does.
  *
  * ```ts
  * backoffDelay({ delay: 1_000, factor: 2, maxDelay: 60_000, jitter: 'none' }, 4); // 8_000
@@ -80,7 +80,7 @@ export function backoffDelay(backoff: ResolvedBackoff, attempt: number, random: 
     case 'equal':
       return Math.floor(wait / 2 + random() * (wait / 2));
     default:
-      return wait;
+      return Math.floor(wait);
   }
 }
 
@@ -105,7 +105,13 @@ export function nextRetry(policy: ResolvedRetry, attempt: number, error: unknown
       return { retry: false, reason: 'refused' };
     }
     const { backoff } = policy;
-    return { retry: true, delay: typeof backoff === 'function' ? backoff(attempt, error) : backoffDelay(backoff, attempt) };
+    return {
+      retry: true,
+      delay:
+        typeof backoff === 'function'
+          ? Math.floor(backoff(attempt, error))
+          : backoffDelay(backoff, attempt),
+    };
   } catch (thrown) {
     return { retry: false, reason: 'threw', error: thrown };
   }
