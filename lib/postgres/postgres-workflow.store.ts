@@ -635,7 +635,7 @@ RETURNING cancel_requested::text AS cancel_requested, terminate_requested::text 
       // The fence: only the lease holder writes, and the row stays locked until commit.
       const fence = new SqlParams();
       const [fenced] = await tx.query<Row>(
-        `SELECT cancel_requested::text AS cancel_requested FROM ${this.t.instances} WHERE id = ${fence.text(id)} AND lease_token = ${fence.text(token)} FOR UPDATE`,
+        `SELECT cancel_requested::text AS cancel_requested, terminate_requested::text AS terminate_requested FROM ${this.t.instances} WHERE id = ${fence.text(id)} AND lease_token = ${fence.text(token)} FOR UPDATE`,
         fence.values,
       );
       if (!fenced) {
@@ -659,7 +659,7 @@ RETURNING cancel_requested::text AS cancel_requested, terminate_requested::text 
       ];
       if (release) {
         const missed = await this.replaceWaits(tx, id, release);
-        const wakeNow = missed || (toBool(fenced.cancel_requested) && write.status === 'suspended');
+        const wakeNow = missed || (toBool(fenced.cancel_requested) && write.status === 'suspended') || (toBool(fenced.terminate_requested) && write.status === 'compensating');
         set.push('lease_token = NULL', 'lease_until = NULL', `wake_at = ${p.bigint(wakeNow ? write.now : release.wakeAt)}`);
       }
       if (set.length > 0) {

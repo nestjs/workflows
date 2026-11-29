@@ -443,7 +443,7 @@ export class InMemoryWorkflowStore implements WorkflowStore {
       i.leaseUntil = null;
 
       const missed = this.signalLog.some((s) => s.id > signalCursor && waits.some((wait) => wait.signal === s.name && wait.key === s.key));
-      i.wakeAt = missed || (i.cancelRequested && w.status === 'suspended') ? w.now : w.release.wakeAt;
+      i.wakeAt = missed || (i.cancelRequested && w.status === 'suspended') || (i.terminateRequested && w.status === 'compensating') ? w.now : w.release.wakeAt;
     }
 
     if (w.status !== undefined || w.output !== undefined || w.error !== undefined || w.customStatus !== undefined || w.release) {

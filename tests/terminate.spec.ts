@@ -12,6 +12,8 @@ const confirmed = new WorkflowSignal<boolean>('carrier.confirmed');
 @Injectable()
 class Gate {
   holdAt: string | null = null;
+  /** The next pass at this point throws, after any hold. */
+  failAt: string | null = null;
   reached = deferred();
   release = deferred();
 
@@ -19,6 +21,10 @@ class Gate {
     if (this.holdAt === point) {
       this.reached.resolve();
       await this.release.promise;
+    }
+    if (this.failAt === point) {
+      this.failAt = null;
+      throw new Error(`${point} failed`);
     }
   }
 }
@@ -31,10 +37,13 @@ class Shipment {
   ) {}
 
   async run(ctx: WorkflowContext, input: { fail?: boolean }) {
-    const undo = (step: string) => ({ compensate: async () => {
-      await this.gate.pass(`undo-${step}`);
-      this.world.record(`undo-${step}`, '');
-    } });
+    const undo = (step: string) => ({
+      compensate: async () => {
+        await this.gate.pass(`undo-${step}`);
+        this.world.record(`undo-${step}`, '');
+      },
+      compensateRetry: { attempts: 3, backoff: { delay: '1h', jitter: 'none' as const } },
+    });
 
     await ctx.step('reserve', () => this.world.record('reserve', ''), undo('reserve'));
     await ctx.step('label', async () => {
@@ -164,4 +173,62 @@ it('takes over from a cancel that no worker has run yet', async () => {
   await node.worker.drain();
   expect(await node.client.getStatus('s-5')).toMatchObject({ status: 'cancelled', error: { name: 'WorkflowTerminatedError', message: 'Right now.' } });
   expect(world.ops()).toEqual(['reserve', 'label']);
+});
+
+it('stops a compensating instance whose running compensation then fails, without waiting out its retry backoff', async () => {
+  const node = await start({ heartbeatInterval: 25_000 });
+  gate.holdAt = 'undo-label';
+  gate.failAt = 'undo-label';
+  await node.client.start(Shipment, { fail: true }, { id: 's-6' });
+  const running = node.worker.drain();
+  await gate.reached.promise;
+
+  expect(
+    await node.client.terminate('s-6', 'Leave the reservation.'),
+  ).toMatchObject({ accepted: true, status: 'compensating' });
+  gate.release.resolve();
+  await running;
+  // The failed attempt scheduled a retry in an hour; the clock has not moved.
+  await node.worker.drain();
+
+  expect(world.ops()).toEqual(['reserve', 'label']);
+  expect(await node.client.getStatus('s-6')).toMatchObject({
+    status: 'cancelled',
+    error: {
+      name: 'WorkflowTerminatedError',
+      message: 'Leave the reservation.',
+    },
+  });
+});
+
+it('still waits out the retry backoff of a compensation that fails after a plain cancel', async () => {
+  const node = await start({ heartbeatInterval: 25_000 });
+  gate.failAt = 'undo-label';
+  await node.client.start(Shipment, {}, { id: 's-7' });
+  await node.worker.drain();
+
+  expect(await node.client.cancel('s-7', 'Changed my mind.')).toMatchObject({
+    accepted: true,
+  });
+  await node.worker.drain();
+  const waiting = await node.client.getStatus('s-7');
+  expect(waiting).toMatchObject({ status: 'compensating' });
+  expect(waiting!.wakeAt).toBeGreaterThan(clock.now());
+
+  await node.worker.drain();
+  expect(await node.client.getStatus('s-7')).toMatchObject({
+    status: 'compensating',
+  });
+
+  clock.set(waiting!.wakeAt!);
+  await node.worker.drain();
+  expect(await node.client.getStatus('s-7')).toMatchObject({
+    status: 'cancelled',
+  });
+  expect(world.ops()).toEqual([
+    'reserve',
+    'label',
+    'undo-label',
+    'undo-reserve',
+  ]);
 });

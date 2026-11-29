@@ -831,7 +831,7 @@ WHERE ${p.in('id', ids)}`,
       // The fence: only the lease holder writes, and the row stays locked until commit.
       const fence = new SqlParams();
       const [fenced] = await tx.query<Row>(
-        `SELECT ${columns(['cancel_requested'])} FROM ${this.t.instances} WHERE id = ${fence.text(id)} AND lease_token = ${fence.text(token)} FOR UPDATE`,
+        `SELECT ${columns(['cancel_requested', 'terminate_requested'])} FROM ${this.t.instances} WHERE id = ${fence.text(id)} AND lease_token = ${fence.text(token)} FOR UPDATE`,
         fence.values,
       );
       if (!fenced) {
@@ -849,7 +849,7 @@ WHERE ${p.in('id', ids)}`,
       let wakeAt: number | null | undefined;
       if (release) {
         const missed = await this.replaceWaits(tx, id, release);
-        wakeAt = missed || (toBool(fenced.cancel_requested) && write.status === 'suspended') ? write.now : release.wakeAt;
+        wakeAt = missed || (toBool(fenced.cancel_requested) && write.status === 'suspended') || (toBool(fenced.terminate_requested) && write.status === 'compensating') ? write.now : release.wakeAt;
       }
       const p = new SqlParams();
       const set = [
