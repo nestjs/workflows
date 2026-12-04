@@ -25,7 +25,10 @@ import type {
   WorkflowWrite,
 } from '../interfaces/workflow-store.interface.js';
 
-/** @internal A `WorkflowStore` without its schedules, which the engine reaches through the core's `Scheduler`. */
+/**
+ * A `WorkflowStore` without its schedules, which the engine reaches through the core's `Scheduler`. Not exported
+ * from the package, but the declaration of a service names it, so it stays in the built declarations.
+ */
 export type WorkflowInstanceStore = Omit<WorkflowStore, WorkflowScheduleMethods>;
 
 /**
