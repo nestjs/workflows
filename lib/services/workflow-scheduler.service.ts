@@ -25,9 +25,11 @@ const RUNNING_PAGE = 100;
 const UNFINISHED: WorkflowStatus[] = ['pending', 'running', 'suspended', 'compensating'];
 
 /**
- * @internal Workflows' schedules on the core's `Scheduler`: this process's workflows are its targets, their declared
+ * Workflows' schedules on the core's `Scheduler`: this process's workflows are its targets, their declared
  * schedules its declarations, and an occurrence starts an instance. The `Scheduler` keeps the declared ones in step
  * with the code and starts the occurrences that are due, for the worker; `WorkflowSchedules` is the public side.
+ * Not exported from the package, but the constructors of two services name it, so it stays in the built
+ * declarations.
  */
 @Injectable()
 export class WorkflowScheduler implements OnApplicationBootstrap {
