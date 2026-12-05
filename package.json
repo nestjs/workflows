@@ -88,7 +88,7 @@
     "@nestjs/drizzle": "0.0.2",
     "@nestjs/locks": "1.0.0",
     "@nestjs/mail": "1.0.0",
-    "@nestjs/outbox": "0.1.4",
+    "@nestjs/outbox": "1.0.0",
     "@nestjs/platform-express": "12.6.3",
     "@nestjs/platform-fastify": "12.6.3",
     "@nestjs/testing": "12.6.3",
