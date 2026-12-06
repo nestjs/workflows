@@ -7,6 +7,9 @@ import { systemClock } from '../time/clock.js';
 import { parseDuration } from '../time/duration.js';
 import { setRepeatingTimer, setTimer } from '../utils/timer.util.js';
 
+/** The longest a poll that keeps failing to reach the store waits before the next one. */
+const MAX_BACKOFF_MS = 60_000;
+
 /**
  * A claim-execute loop under leases, any number of processes sharing a store: it claims due items (as many as it has
  * free slots), executes them, renews each one's lease every `heartbeatInterval` (a third of the lease by default), and
@@ -14,7 +17,10 @@ import { setRepeatingTimer, setTimer } from '../utils/timer.util.js';
  * that holds a renewal up (a lock its row waits on) gets no more of them meanwhile: one asked for in the meantime goes
  * out once that one answered, or beside it once it went a heartbeat interval unanswered (a connection that died without
  * an error never answers), and none more while those two are in flight. It looks for work every `pollInterval`, and at
- * once after `kick()` (a local write made something due) or when an item ends. `drain()` runs due items on demand, for
+ * once after `kick()` (a local write made something due) or when an item ends. A poll whose claim or production fails
+ * waits longer before the next one, doubling from `pollInterval` up to 60 s, and the wait returns to `pollInterval`
+ * after a poll that succeeds, so a store that is down is reported a handful of times rather than on every interval.
+ * `drain()` runs due items on demand, for
  * tests and scripts.
  *
  * Shutdown is graceful: call `shutdown()` from `onModuleDestroy`. It stops claiming, aborts every running item's
@@ -66,6 +72,8 @@ export class LeasedWorker<T> {
   private loop?: Promise<void>;
   /** When the loop next calls `produce()` (`performance.now()`). */
   private produceAt = 0;
+  /** Polls in a row that failed to claim or produce: each one makes the loop wait longer, up to `MAX_BACKOFF_MS`. */
+  private failures = 0;
 
   constructor(private readonly options: LeasedWorkerOptions<T>) {
     const name = options.name ?? 'worker';
@@ -190,12 +198,14 @@ export class LeasedWorker<T> {
 
   private async poll(): Promise<void> {
     while (!this.stopped) {
+      let failed = false;
       if (this.options.produce && performance.now() >= this.produceAt) {
         this.produceAt = performance.now() + this.produceMs;
         try {
           await this.options.produce();
         } catch (error) {
           this.report(error, 'produce');
+          failed = true;
         }
       }
 
@@ -208,9 +218,11 @@ export class LeasedWorker<T> {
           }
         } catch (error) {
           this.report(error, 'claim');
+          failed = true;
         }
       }
 
+      this.failures = failed ? this.failures + 1 : 0;
       await this.idle();
     }
   }
@@ -221,13 +233,14 @@ export class LeasedWorker<T> {
       return Promise.resolve();
     }
 
+    const wait = this.failures > 0 ? Math.min(this.pollMs * 2 ** Math.min(this.failures - 1, 16), MAX_BACKOFF_MS) : this.pollMs;
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer);
         this.wake = undefined;
         resolve();
       };
-      const timer = setTimer(done, this.pollMs);
+      const timer = setTimer(done, wait);
       this.wake = () => {
         this.kicked = false;
         done();

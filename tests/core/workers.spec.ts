@@ -753,6 +753,47 @@ describe('LeasedWorker', () => {
     expect(errors).toEqual(expect.arrayContaining([['produce', 'schedules unreachable'], ['claim', 'store unreachable']]));
   });
 
+  it('waits longer after each poll that fails and returns to the poll interval after one that succeeds', async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    let failing = true;
+    const worker = workerOn(new JobQueue(), async () => undefined, {
+      pollInterval: '100ms',
+      claim: async () => {
+        attempts++;
+        if (failing) {
+          throw new Error('store unreachable');
+        }
+        return [];
+      },
+      onError: () => undefined,
+    });
+
+    try {
+      worker.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempts).toBe(2);
+      await vi.advanceTimersByTimeAsync(199);
+      expect(attempts).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(attempts).toBe(3);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(attempts).toBe(4);
+
+      failing = false;
+      await vi.advanceTimersByTimeAsync(800);
+      expect(attempts).toBe(5);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempts).toBe(6);
+    } finally {
+      await worker.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
   it('refuses settings it can not use, naming them, and names its owner after the host and process by default', () => {
     const claim = async () => [];
     const renew = async () => true;
