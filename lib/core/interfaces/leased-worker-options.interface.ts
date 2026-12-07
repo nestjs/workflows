@@ -87,7 +87,11 @@ export interface LeasedWorkerOptions<T> {
   owner?: string;
   /** Items executed at once by this worker. Default 10. */
   concurrency?: number;
-  /** How often to look for due items when not kicked. Default `'1s'`. */
+  /**
+   * How often to look for due items when not kicked. Default `'1s'`. A poll whose claim (or, with no free slot, whose
+   * production) fails is reported and the next one waits longer, doubling from this interval up to 60 s (or this
+   * interval, if longer), until a poll succeeds.
+   */
   pollInterval?: Duration;
   /** How long a claim is valid without a renewal. Default `'30s'`. */
   leaseDuration?: Duration;
