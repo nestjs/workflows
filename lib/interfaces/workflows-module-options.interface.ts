@@ -15,7 +15,10 @@ export interface WorkflowWorkerOptions {
   id?: string;
   /** Instances executed at once by this process. Default 10. */
   concurrency?: number;
-  /** How often to look for due instances. Default 1s; local starts and signals wake the loop at once. */
+  /**
+   * How often to look for due instances. Default 1s; local starts and signals wake the loop at once. While the store
+   * is unreachable, the wait doubles up to 60 s.
+   */
   pollInterval?: Duration;
   /** How long a claim is valid without a heartbeat. Default 30s. */
   leaseDuration?: Duration;

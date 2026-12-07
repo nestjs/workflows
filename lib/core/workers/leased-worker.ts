@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import { Logger } from '@nestjs/common';
 import type { Clock } from '../interfaces/clock.interface.js';
 import type { LeasedRun, LeasedWorkerOptions, LeaseRequest } from '../interfaces/leased-worker-options.interface.js';
+import { backoffDelay } from '../retries/retry.js';
 import { systemClock } from '../time/clock.js';
 import { parseDuration } from '../time/duration.js';
 import { setRepeatingTimer, setTimer } from '../utils/timer.util.js';
@@ -17,11 +18,11 @@ const MAX_BACKOFF_MS = 60_000;
  * that holds a renewal up (a lock its row waits on) gets no more of them meanwhile: one asked for in the meantime goes
  * out once that one answered, or beside it once it went a heartbeat interval unanswered (a connection that died without
  * an error never answers), and none more while those two are in flight. It looks for work every `pollInterval`, and at
- * once after `kick()` (a local write made something due) or when an item ends. A poll whose claim or production fails
- * waits longer before the next one, doubling from `pollInterval` up to 60 s, and the wait returns to `pollInterval`
- * after a poll that succeeds, so a store that is down is reported a handful of times rather than on every interval.
- * `drain()` runs due items on demand, for
- * tests and scripts.
+ * once after `kick()` (a local write made something due) or when an item ends. A poll whose claim fails (or, with no
+ * free slot to claim for, whose production fails) waits longer before the next one, doubling from `pollInterval` up to
+ * 60 s (or `pollInterval`, if longer), and the wait returns to `pollInterval` after one that succeeds, so a store that
+ * is down is reported a handful of times rather than on every interval. `drain()` runs due items on demand, for tests
+ * and scripts.
  *
  * Shutdown is graceful: call `shutdown()` from `onModuleDestroy`. It stops claiming, aborts every running item's
  * `signal`, and gives in-flight claims and executions a shared `shutdownTimeout`. Items claimed within that time
@@ -72,7 +73,7 @@ export class LeasedWorker<T> {
   private loop?: Promise<void>;
   /** When the loop next calls `produce()` (`performance.now()`). */
   private produceAt = 0;
-  /** Polls in a row that failed to claim or produce: each one makes the loop wait longer, up to `MAX_BACKOFF_MS`. */
+  /** Polls in a row whose claim (or, without one, production) failed: each one makes the loop wait longer. */
   private failures = 0;
 
   constructor(private readonly options: LeasedWorkerOptions<T>) {
@@ -198,14 +199,17 @@ export class LeasedWorker<T> {
 
   private async poll(): Promise<void> {
     while (!this.stopped) {
-      let failed = false;
+      // The poll's last call to the store decides: the claim's, else the production's. A poll that made none changes
+      // nothing.
+      let reached: boolean | undefined;
       if (this.options.produce && performance.now() >= this.produceAt) {
         this.produceAt = performance.now() + this.produceMs;
         try {
           await this.options.produce();
+          reached = true;
         } catch (error) {
           this.report(error, 'produce');
-          failed = true;
+          reached = false;
         }
       }
 
@@ -216,13 +220,16 @@ export class LeasedWorker<T> {
           for (const execution of executions) {
             void execution.finally(() => this.kick());
           }
+          reached = true;
         } catch (error) {
           this.report(error, 'claim');
-          failed = true;
+          reached = false;
         }
       }
 
-      this.failures = failed ? this.failures + 1 : 0;
+      if (reached !== undefined) {
+        this.failures = reached ? 0 : this.failures + 1;
+      }
       await this.idle();
     }
   }
@@ -233,7 +240,13 @@ export class LeasedWorker<T> {
       return Promise.resolve();
     }
 
-    const wait = this.failures > 0 ? Math.min(this.pollMs * 2 ** Math.min(this.failures - 1, 16), MAX_BACKOFF_MS) : this.pollMs;
+    const backoff = {
+      delay: this.pollMs,
+      factor: 2,
+      maxDelay: Math.max(this.pollMs, MAX_BACKOFF_MS),
+      jitter: 'none' as const,
+    };
+    const wait = this.failures > 0 ? backoffDelay(backoff, this.failures) : this.pollMs;
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer);
