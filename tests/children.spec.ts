@@ -311,11 +311,26 @@ describe('a parent started again under the id of a deleted one', () => {
       error: {
         name: 'WorkflowIdConflictError',
         message:
-          'Instance "order-14/shipping#1" of "shipping" was started by an earlier instance "order-14", deleted since. ' +
-          'Delete the child too, or give it an id of its own ({ id }).',
+          'Instance "order-14/shipping#1" of "shipping" was started by an earlier instance "order-14", deleted since, ' +
+          'and has ended. Delete both and start again, or give the child an id of its own ({ id }).',
       },
       journal: [{ name: '$child:order-14/shipping#1', status: 'failed' }],
     });
+  });
+
+  it('takes over the old child while it is still running', async () => {
+    const node = await start();
+    await node.client.start(Fulfilment, { orderId: 'o-16' }, { id: 'order-16' });
+    await node.worker.drain();
+    await node.client.delete('order-16', { force: true });
+    clock.advance('1m');
+
+    await node.client.start(Fulfilment, { orderId: 'o-16' }, { id: 'order-16' });
+    await node.worker.drain();
+    expect(await node.client.getStatus('order-16/shipping#1')).toMatchObject({ status: 'suspended' });
+    await node.client.signal(pickedUp, { by: 'DHL' }, { key: 'o-16' });
+    await node.worker.drain();
+    expect(await node.client.getStatus('order-16')).toMatchObject({ status: 'completed', output: { shipped: 'LBL-o-16', by: 'DHL' } });
   });
 
   it('runs a new child once the old one is deleted too, and gets its end', async () => {
