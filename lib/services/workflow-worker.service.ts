@@ -18,7 +18,7 @@ import type { SerializedWorkflowError } from '../interfaces/serialized-workflow-
 import { resolveRetry } from '../core/retries/retry.js';
 import { resolveJournalLimits } from '../utils/journal-limits.util.js';
 import { normalize } from '../utils/normalize.util.js';
-import { assertSameInstance } from '../utils/new-instance.util.js';
+import { assertSameInstance, childEndedId } from '../utils/new-instance.util.js';
 import { CHILD_ENDED_SIGNAL } from '../workflows.constants.js';
 import type { WorkflowStatus } from '../interfaces/workflow-instance.interface.js';
 import {
@@ -112,7 +112,7 @@ export class WorkflowWorker implements OnApplicationBootstrap, OnModuleDestroy, 
         } else {
           assertSameInstance(instance, child, { input: true, parent: true });
         }
-        return instance;
+        return { instance, created };
       },
       clock: this.clock,
       events,
@@ -495,7 +495,7 @@ export class WorkflowWorker implements OnApplicationBootstrap, OnModuleDestroy, 
       release: this.release(exec, null, []),
       ...(instance.parentId === null
         ? {}
-        : { signal: { name: CHILD_ENDED_SIGNAL, key: instance.id, dedupeId: instance.id, payload: ended, now: this.clock.now() } }),
+        : { signal: { name: CHILD_ENDED_SIGNAL, key: instance.id, dedupeId: childEndedId(instance), payload: ended, now: this.clock.now() } }),
     });
     if (!ok) {
       return this.leaseLostWarning(instance);

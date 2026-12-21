@@ -88,10 +88,10 @@ export interface ExecutionDeps {
   /** The workflow `ctx.startChild()` starts: its name, version and run timeout (`WorkflowRegistry.resolve()`). */
   resolve(workflow: Type<unknown> | string, version?: number): WorkflowMetadata;
   /**
-   * Creates a child, or finds the one an interrupted execution created, and throws
+   * Creates a child, or finds the one an interrupted execution created (`created: false`), and throws
    * `WorkflowIdConflictError` if the id holds another instance.
    */
-  createChild(instance: NewWorkflowInstance): Promise<WorkflowInstance>;
+  createChild(instance: NewWorkflowInstance): Promise<{ instance: WorkflowInstance; created: boolean }>;
   clock: WorkflowClock;
   events: WorkflowEvents;
   defaultRetry: ResolvedRetry;
@@ -658,7 +658,16 @@ export class WorkflowExecution {
 
     let created: WorkflowInstance;
     try {
-      created = await this.deps.createChild(child);
+      const found = await this.deps.createChild(child);
+      // The pending entry goes in before the child is created, so a child found without one was
+      // started by an earlier instance under this id, deleted since: its end is not this run's.
+      if (!entry && !found.created) {
+        throw new WorkflowIdConflictError(
+          `Instance "${child.id}" of "${child.workflow}" was started by an earlier instance "${this.instance.id}", deleted since. ` +
+            'Delete the child too, or give it an id of its own ({ id }).',
+        );
+      }
+      created = found.instance;
     } catch (error) {
       if (!(error instanceof WorkflowIdConflictError)) {
         this.storeError = error;

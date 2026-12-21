@@ -14,7 +14,7 @@ import type { Journaled } from '../interfaces/workflow-context.interface.js';
 import { WorkflowFailedError, type WorkflowFailureStatus } from '../errors/workflow-failed.error.js';
 import { WorkflowResultTimeoutError } from '../errors/workflow-result-timeout.error.js';
 import { normalize } from '../utils/normalize.util.js';
-import { assertSameInstance, newInstance } from '../utils/new-instance.util.js';
+import { assertSameInstance, childEndedId, newInstance } from '../utils/new-instance.util.js';
 import { signalName, type WorkflowSignal } from '../signals/workflow.signal.js';
 import type { EncodedWorkflowStore } from '../storage/encoded-workflow.store.js';
 import { ENGINE_STORE, WorkflowStorage } from '../storage/workflow.storage.js';
@@ -444,7 +444,7 @@ export class WorkflowClient implements BeforeApplicationShutdown {
     // A parent waiting for this child would wait forever: it ends for the parent as cancelled.
     if (details.parentId !== null && !FINISHED.includes(details.status)) {
       const ended = { status: 'cancelled', error: { name: 'WorkflowDeletedError', message: `Child instance "${id}" was deleted before it ended.` } };
-      await this.store.signal({ name: CHILD_ENDED_SIGNAL, key: id, dedupeId: id, payload: ended, now: this.clock.now() });
+      await this.store.signal({ name: CHILD_ENDED_SIGNAL, key: id, dedupeId: childEndedId(details), payload: ended, now: this.clock.now() });
       this.worker.kick();
     }
   }
