@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { WorkflowIdConflictError } from '../errors/workflow-id-conflict.error.js';
 import type { WorkflowMetadata } from '../interfaces/workflow-decorator-options.interface.js';
 import type { WorkflowInstance, WorkflowParentClose } from '../interfaces/workflow-instance.interface.js';
@@ -99,6 +100,15 @@ function keyOf(workflow: WorkflowMetadata, input: unknown, caller: string, kind:
     throw new TypeError(`The ${named} of workflow "${workflow.name}" returned ${JSON.stringify(key)}. Return a non-empty string, or null for none.`);
   }
   return key;
+}
+
+/**
+ * The `dedupeId` of the `CHILD_ENDED_SIGNAL` a child sends: one per instance, so a retried child
+ * still ends once, while a child created again under the id of a deleted one gets an end of its
+ * own. Hashed: the id alone may take all of a store's room for a dedupe id (255 on MySQL).
+ */
+export function childEndedId(child: Pick<WorkflowInstance, 'id' | 'createdAt'>): string {
+  return createHash('sha256').update(`${child.createdAt}:${child.id}`).digest('base64url');
 }
 
 /**

@@ -88,10 +88,10 @@ export interface ExecutionDeps {
   /** The workflow `ctx.startChild()` starts: its name, version and run timeout (`WorkflowRegistry.resolve()`). */
   resolve(workflow: Type<unknown> | string, version?: number): WorkflowMetadata;
   /**
-   * Creates a child, or finds the one an interrupted execution created, and throws
+   * Creates a child, or finds the one an interrupted execution created (`created: false`), and throws
    * `WorkflowIdConflictError` if the id holds another instance.
    */
-  createChild(instance: NewWorkflowInstance): Promise<WorkflowInstance>;
+  createChild(instance: NewWorkflowInstance): Promise<{ instance: WorkflowInstance; created: boolean }>;
   clock: WorkflowClock;
   events: WorkflowEvents;
   defaultRetry: ResolvedRetry;
@@ -658,7 +658,17 @@ export class WorkflowExecution {
 
     let created: WorkflowInstance;
     try {
-      created = await this.deps.createChild(child);
+      const found = await this.deps.createChild(child);
+      // The pending entry goes in before the child is created, so a child found without one was
+      // started by an earlier instance under this id, deleted since. One still running is taken
+      // over, as its end is yet to come; the end of a finished one never reaches this run.
+      if (!entry && !found.created && ENDED.includes(found.instance.status)) {
+        throw new WorkflowIdConflictError(
+          `Instance "${child.id}" of "${child.workflow}" was started by an earlier instance "${this.instance.id}", deleted since, ` +
+            'and has ended. Delete both and start again, or give the child an id of its own ({ id }).',
+        );
+      }
+      created = found.instance;
     } catch (error) {
       if (!(error instanceof WorkflowIdConflictError)) {
         this.storeError = error;
@@ -1480,6 +1490,9 @@ interface StepFrame {
  */
 const insideStep = new AsyncLocalStorage<StepFrame>();
 const PARENT_CLOSE: WorkflowParentClose[] = ['cancel', 'terminate', 'abandon'];
+
+/** The statuses an instance ends with. */
+const ENDED: WorkflowStatus[] = ['completed', 'failed', 'cancelled', 'compensation_failed'];
 
 /** The most a custom status (`ctx.setStatus()`) may take as JSON. */
 const MAX_CUSTOM_STATUS_BYTES = 16_384;
