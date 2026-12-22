@@ -414,15 +414,15 @@ ORDER BY s.id LIMIT ${p.int(query.limit)} OFFSET ${p.int(query.offset)}`,
     const p = new SqlParams();
     const now = p.bigint(request.now);
     const rows = await this.executor.query<Row>(
-      `WITH claimed AS (
+      `WITH due AS MATERIALIZED (
+  SELECT id FROM ${this.t.schedules}
+  WHERE NOT paused AND wake_at IS NOT NULL AND wake_at <= ${now} AND (lease_until IS NULL OR lease_until < ${now}) AND ${p.in('workflow', request.workflows)}
+  ORDER BY wake_at, id LIMIT ${p.int(request.limit)}
+  FOR UPDATE SKIP LOCKED
+), claimed AS (
   UPDATE ${this.t.schedules}
   SET lease_token = ${p.text(request.token)}, lease_owner = ${p.text(request.owner)}, lease_until = ${p.bigint(request.leaseUntil)}
-  WHERE id IN (
-    SELECT id FROM ${this.t.schedules}
-    WHERE NOT paused AND wake_at IS NOT NULL AND wake_at <= ${now} AND (lease_until IS NULL OR lease_until < ${now}) AND ${p.in('workflow', request.workflows)}
-    ORDER BY wake_at, id LIMIT ${p.int(request.limit)}
-    FOR UPDATE SKIP LOCKED
-  )
+  WHERE id IN (SELECT id FROM due)
   RETURNING *
 )
 SELECT ${columns(SCHEDULE_COLUMNS)} FROM claimed ORDER BY claimed.wake_at, claimed.id`,
@@ -598,11 +598,11 @@ WHERE rl.workflow = v.workflow AND rl.key = v.key`,
   /** Leases the instances `due` (a subquery of `p`'s statement) selects and locks. */
   private async lease(db: SqlTransaction, request: WorkflowClaimRequest, due: string, p: SqlParams): Promise<WorkflowInstance[]> {
     const rows = await db.query<Row>(
-      `WITH claimed AS (
+      `WITH due AS MATERIALIZED (${due}), claimed AS (
   UPDATE ${this.t.instances}
   SET lease_token = ${p.text(request.token)}, lease_owner = ${p.text(request.owner)}, lease_until = ${p.bigint(request.leaseUntil)},
     runs = runs + 1, updated_at = ${p.bigint(request.now)}, status = CASE WHEN status = 'compensating' THEN status ELSE 'running' END
-  WHERE id IN (${due})
+  WHERE id IN (SELECT id FROM due)
   RETURNING *
 )
 SELECT ${columns(INSTANCE_COLUMNS)} FROM claimed ORDER BY claimed.priority, claimed.wake_at, claimed.created_at, claimed.id`,
