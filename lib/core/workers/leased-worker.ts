@@ -348,7 +348,9 @@ class Run<T> implements LeasedRun {
   private landed = 0;
   /** When the lease last extended to, on the worker's clock. */
   private deadline: number;
-  /** Aborts the run when `deadline` passes without a renewal landing. */
+  /** Whether the latest renewal failed to reach the store; cleared when one lands. */
+  private failing = false;
+  /** Aborts the run when `deadline` passes with a renewal failed or unanswered. */
   private expiry?: NodeJS.Timeout;
   /** The renewal asked for while none could go out, which goes out as soon as one can: its callers' answer. */
   private again?: { promise: Promise<boolean>; resolve(held: boolean): void };
@@ -385,16 +387,13 @@ class Run<T> implements LeasedRun {
    * answered), those asked for meanwhile sharing it, and resolves with its answer. A renewal a heartbeat interval
    * unanswered no longer holds the next one back, as it may never answer (a connection that died without an error):
    * the next goes out beside it, and no third while both are in flight. One that lands after a later one did leaves
-   * its older `until`, so one more follows it. None goes once the lease is lost (an answer, the deadline passing, or
-   * `loseLease()`), the run ended, or it was detached: those asked for meanwhile resolve as `renew()` would then.
+   * its older `until`, so one more follows it. None goes once the lease is lost (an answer, a failed renewal at the
+   * deadline, or `loseLease()`), the run ended, or it was detached: those asked for meanwhile resolve as `renew()`
+   * would then.
    */
   renew(): Promise<boolean> {
     if (this.lost || this.isDetached || this.ended) {
       return Promise.resolve(!this.lost);
-    }
-    if (this.expired()) {
-      this.loseLease();
-      return Promise.resolve(false);
     }
     return this.canSend() ? this.send() : this.ask();
   }
@@ -404,7 +403,7 @@ class Run<T> implements LeasedRun {
     return this.clock.now() >= this.deadline;
   }
 
-  /** Aborts the run at its lease's deadline until a renewal pushes the deadline out. */
+  /** At the lease's deadline, aborts a run whose renewal failed or stayed unanswered; otherwise asks the store once more. */
   private armExpiry(): void {
     clearTimeout(this.expiry);
     this.expiry = undefined;
@@ -413,10 +412,13 @@ class Run<T> implements LeasedRun {
     }
     this.expiry = setTimer(() => {
       this.expiry = undefined;
-      if (this.expired()) {
+      if (!this.expired()) {
+        this.armExpiry();
+      } else if (this.failing || [...this.inFlight].some((renewal) => renewal.late)) {
         this.loseLease();
       } else {
-        this.armExpiry();
+        // No renewal went out in time (a step blocked the event loop): the store may still hold the lease.
+        void this.renew();
       }
     }, Math.max(0, this.deadline - this.clock.now())).unref();
   }
@@ -450,10 +452,6 @@ class Run<T> implements LeasedRun {
     if (this.lost || this.isDetached || this.ended) {
       this.again = undefined;
       again.resolve(!this.lost);
-    } else if (this.expired()) {
-      this.again = undefined;
-      this.loseLease();
-      again.resolve(false);
     } else if (this.canSend()) {
       this.again = undefined;
       void this.send().then(again.resolve);
@@ -462,17 +460,17 @@ class Run<T> implements LeasedRun {
 
   /** Sends a renewal, and once it answered, before its callers hear it, the one asked for meanwhile if it can go. */
   private send(): Promise<boolean> {
-    if (this.expired()) {
-      this.loseLease();
-      return Promise.resolve(false);
-    }
     const renewal: Renewal = {
       seq: ++this.sent,
       late: false,
       // Unanswered for a heartbeat interval, it no longer holds the next one back.
       timer: setTimer(() => {
         renewal.late = true;
-        this.flush();
+        if (this.expired()) {
+          this.loseLease();
+        } else {
+          this.flush();
+        }
       }, this.heartbeatMs).unref(),
     };
     this.inFlight.add(renewal);
@@ -488,14 +486,11 @@ class Run<T> implements LeasedRun {
   /** One renewal: `false` once it found the lease gone; one that fails keeps it until the deadline. */
   private async renewOnce(seq: number): Promise<boolean> {
     const now = this.clock.now();
-    if (now >= this.deadline) {
-      this.loseLease();
-      return false;
-    }
     let held: boolean;
     try {
       held = await this.renewer(now + this.leaseMs);
     } catch {
+      this.failing = true;
       if (this.lost) {
         return false;
       }
@@ -513,6 +508,7 @@ class Run<T> implements LeasedRun {
       this.loseLease();
       return false;
     }
+    this.failing = false;
     this.deadline = now + this.leaseMs;
     if (this.expired()) {
       this.loseLease();

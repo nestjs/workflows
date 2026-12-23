@@ -161,6 +161,33 @@ describe('leases', () => {
     expect(await node.client.getStatus('lease-1')).toMatchObject({ status: 'running', runs: 1 });
   });
 
+  it('keeps a run whose step blocked the event loop past the lease, while the store still holds it', async () => {
+    let runs = 0;
+    let aborted: boolean | undefined;
+
+    @Workflow('blocking')
+    class Blocking {
+      async run(ctx: WorkflowContext) {
+        return ctx.step('render', async (s) => {
+          runs++;
+          const end = Date.now() + 260;
+          while (Date.now() < end);
+          await sleep(20);
+          aborted = s.signal.aborted;
+          return 'done';
+        });
+      }
+    }
+
+    const node = await start([Blocking], { worker: { leaseDuration: 200, heartbeatInterval: 40 } });
+    await node.client.start(Blocking, undefined, { id: 'blocking-1' });
+    await node.worker.drain({ maxRounds: 1 });
+
+    expect(runs).toBe(1);
+    expect(aborted).toBe(false);
+    expect(await node.client.getStatus('blocking-1')).toMatchObject({ status: 'completed', runs: 1 });
+  });
+
   it('runs many instances across two polling workers, each step exactly once', async () => {
     @Workflow('two-steps')
     class TwoSteps {
