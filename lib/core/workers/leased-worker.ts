@@ -14,7 +14,8 @@ const MAX_BACKOFF_MS = 60_000;
 /**
  * A claim-execute loop under leases, any number of processes sharing a store: it claims due items (as many as it has
  * free slots), executes them, renews each one's lease every `heartbeatInterval` (a third of the lease by default), and
- * aborts an item's `signal` when a renewal finds its lease gone. An item has one renewal in flight at a time, so a store
+ * aborts an item's `signal` when a renewal finds its lease gone or its lease deadline passes without a renewal landing.
+ * An item has one renewal in flight at a time, so a store
  * that holds a renewal up (a lock its row waits on) gets no more of them meanwhile: one asked for in the meantime goes
  * out once that one answered, or beside it once it went a heartbeat interval unanswered (a connection that died without
  * an error never answers), and none more while those two are in flight. It looks for work every `pollInterval`, and at
@@ -282,14 +283,16 @@ export class LeasedWorker<T> {
     this.claiming.set(claim, abandon);
     try {
       const items = await claim;
-      return items.map((item) => this.launch(item));
+      return items.map((item) => this.launch(item, lease.until));
     } finally {
       this.claiming.delete(claim);
     }
   }
 
-  private launch(item: T): Promise<void> {
-    const run: Run<T> = new Run(item, this.heartbeatMs, () => this.renew(run));
+  private launch(item: T, leaseUntil: number): Promise<void> {
+    const run: Run<T> = new Run(item, this.heartbeatMs, this.leaseMs, this.clock, leaseUntil, (until) =>
+      this.options.renew(item, until),
+    );
     this.runs.add(run);
     if (this.stopped) {
       run.halt();
@@ -310,10 +313,6 @@ export class LeasedWorker<T> {
         this.runs.delete(run);
       });
     return run.done;
-  }
-
-  private renew(run: Run<T>): Promise<boolean> {
-    return this.options.renew(run.item, this.clock.now() + this.leaseMs);
   }
 
   private report(error: unknown, stage: 'claim' | 'produce' | 'execute'): void {
@@ -347,14 +346,24 @@ class Run<T> implements LeasedRun {
   private sent = 0;
   /** The `seq` of the latest renewal that landed (the store wrote its `until`). */
   private landed = 0;
+  /** When the lease last extended to, on the worker's clock. */
+  private deadline: number;
+  /** Aborts the run when `deadline` passes without a renewal landing. */
+  private expiry?: NodeJS.Timeout;
   /** The renewal asked for while none could go out, which goes out as soon as one can: its callers' answer. */
   private again?: { promise: Promise<boolean>; resolve(held: boolean): void };
 
   constructor(
     readonly item: T,
     private readonly heartbeatMs: number,
-    private readonly renewer: () => Promise<boolean>,
-  ) {}
+    private readonly leaseMs: number,
+    private readonly clock: Clock,
+    leaseUntil: number,
+    private readonly renewer: (until: number) => Promise<boolean>,
+  ) {
+    this.deadline = leaseUntil;
+    this.armExpiry();
+  }
 
   get signal(): AbortSignal {
     return this.controller.signal;
@@ -376,14 +385,40 @@ class Run<T> implements LeasedRun {
    * answered), those asked for meanwhile sharing it, and resolves with its answer. A renewal a heartbeat interval
    * unanswered no longer holds the next one back, as it may never answer (a connection that died without an error):
    * the next goes out beside it, and no third while both are in flight. One that lands after a later one did leaves
-   * its older `until`, so one more follows it. None goes once the lease is lost (an answer, or `loseLease()`), the run
-   * ended, or it was detached: those asked for meanwhile resolve as `renew()` would then.
+   * its older `until`, so one more follows it. None goes once the lease is lost (an answer, the deadline passing, or
+   * `loseLease()`), the run ended, or it was detached: those asked for meanwhile resolve as `renew()` would then.
    */
   renew(): Promise<boolean> {
     if (this.lost || this.isDetached || this.ended) {
       return Promise.resolve(!this.lost);
     }
+    if (this.expired()) {
+      this.loseLease();
+      return Promise.resolve(false);
+    }
     return this.canSend() ? this.send() : this.ask();
+  }
+
+  /** Whether the lease's deadline passed on the worker's clock. */
+  private expired(): boolean {
+    return this.clock.now() >= this.deadline;
+  }
+
+  /** Aborts the run at its lease's deadline until a renewal pushes the deadline out. */
+  private armExpiry(): void {
+    clearTimeout(this.expiry);
+    this.expiry = undefined;
+    if (this.lost || this.isDetached || this.ended) {
+      return;
+    }
+    this.expiry = setTimer(() => {
+      this.expiry = undefined;
+      if (this.expired()) {
+        this.loseLease();
+      } else {
+        this.armExpiry();
+      }
+    }, Math.max(0, this.deadline - this.clock.now())).unref();
   }
 
   /** Whether a renewal can go out now: none is in flight, or one went a heartbeat interval unanswered; never a third. */
@@ -415,6 +450,10 @@ class Run<T> implements LeasedRun {
     if (this.lost || this.isDetached || this.ended) {
       this.again = undefined;
       again.resolve(!this.lost);
+    } else if (this.expired()) {
+      this.again = undefined;
+      this.loseLease();
+      again.resolve(false);
     } else if (this.canSend()) {
       this.again = undefined;
       void this.send().then(again.resolve);
@@ -423,6 +462,10 @@ class Run<T> implements LeasedRun {
 
   /** Sends a renewal, and once it answered, before its callers hear it, the one asked for meanwhile if it can go. */
   private send(): Promise<boolean> {
+    if (this.expired()) {
+      this.loseLease();
+      return Promise.resolve(false);
+    }
     const renewal: Renewal = {
       seq: ++this.sent,
       late: false,
@@ -442,19 +485,40 @@ class Run<T> implements LeasedRun {
     return answer;
   }
 
-  /** One renewal: `false` once it found the lease gone; one that fails keeps the lease. */
+  /** One renewal: `false` once it found the lease gone; one that fails keeps it until the deadline. */
   private async renewOnce(seq: number): Promise<boolean> {
+    const now = this.clock.now();
+    if (now >= this.deadline) {
+      this.loseLease();
+      return false;
+    }
     let held: boolean;
     try {
-      held = await this.renewer();
+      held = await this.renewer(now + this.leaseMs);
     } catch {
+      if (this.lost) {
+        return false;
+      }
+      if (this.expired()) {
+        this.loseLease();
+        return false;
+      }
       // Transient: the next heartbeat tries again before the lease runs out.
       return true;
+    }
+    if (this.lost) {
+      return false;
     }
     if (!held) {
       this.loseLease();
       return false;
     }
+    this.deadline = now + this.leaseMs;
+    if (this.expired()) {
+      this.loseLease();
+      return false;
+    }
+    this.armExpiry();
     // It landed after a later renewal did (on a slower connection): the store keeps its older `until` now.
     if (seq < this.landed) {
       void this.ask();
@@ -469,6 +533,8 @@ class Run<T> implements LeasedRun {
     }
     this.lost = true;
     clearInterval(this.heartbeat);
+    clearTimeout(this.expiry);
+    this.expiry = undefined;
     this.controller.abort(new Error('The lease was lost: another worker may run this item now.'));
   }
 
@@ -483,11 +549,15 @@ class Run<T> implements LeasedRun {
   detach(): void {
     this.isDetached = true;
     clearInterval(this.heartbeat);
+    clearTimeout(this.expiry);
+    this.expiry = undefined;
   }
 
   /** Its `execute` settled: no more heartbeats, and no more renewals. */
   end(): void {
     this.ended = true;
     clearInterval(this.heartbeat);
+    clearTimeout(this.expiry);
+    this.expiry = undefined;
   }
 }
