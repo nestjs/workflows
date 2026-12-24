@@ -411,15 +411,21 @@ class Run<T> implements LeasedRun {
       return;
     }
     this.expiry = setTimer(() => {
-      this.expiry = undefined;
-      if (!this.expired()) {
-        this.armExpiry();
-      } else if (this.failing || [...this.inFlight].some((renewal) => renewal.late)) {
-        this.loseLease();
-      } else {
-        // No renewal went out in time (a step blocked the event loop): the store may still hold the lease.
-        void this.renew();
-      }
+      const expiry = this.expiry;
+      // Timers run before I/O: a renewal answered while a step blocked the event loop is read first.
+      setImmediate(() => {
+        if (this.expiry !== expiry) {
+          return;
+        }
+        if (!this.expired()) {
+          this.armExpiry();
+        } else if (this.failing || [...this.inFlight].some((renewal) => renewal.late)) {
+          this.loseLease();
+        } else {
+          // No renewal went out in time (a step blocked the event loop): the store may still hold the lease.
+          void this.renew();
+        }
+      });
     }, Math.max(0, this.deadline - this.clock.now())).unref();
   }
 
@@ -466,11 +472,7 @@ class Run<T> implements LeasedRun {
       // Unanswered for a heartbeat interval, it no longer holds the next one back.
       timer: setTimer(() => {
         renewal.late = true;
-        if (this.expired()) {
-          this.loseLease();
-        } else {
-          this.flush();
-        }
+        this.flush();
       }, this.heartbeatMs).unref(),
     };
     this.inFlight.add(renewal);
@@ -510,10 +512,6 @@ class Run<T> implements LeasedRun {
     }
     this.failing = false;
     this.deadline = now + this.leaseMs;
-    if (this.expired()) {
-      this.loseLease();
-      return false;
-    }
     this.armExpiry();
     // It landed after a later renewal did (on a slower connection): the store keeps its older `until` now.
     if (seq < this.landed) {

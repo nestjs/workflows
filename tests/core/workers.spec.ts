@@ -246,6 +246,39 @@ describe('LeasedWorker', () => {
     }
   });
 
+  it('keeps a run whose renewal was in flight when its step blocked the event loop past the lease', async () => {
+    const queue = new JobQueue();
+    queue.add('render');
+    let asked = false;
+    let lost: boolean | undefined;
+    const worker = workerOn(
+      queue,
+      async (_job, run) => {
+        while (!asked) {
+          await turn();
+        }
+        const end = Date.now() + 260;
+        while (Date.now() < end);
+        await sleep(60);
+        lost = run.leaseLost;
+      },
+      {
+        leaseDuration: 200,
+        heartbeatInterval: 40,
+        renew: async (job, until) => {
+          asked = true;
+          await turn();
+          await turn();
+          return queue.renew(job, until);
+        },
+      },
+    );
+
+    await worker.drain();
+
+    expect(lost).toBe(false);
+  });
+
   it('renews an item one renewal at a time: what asks while one is held up waits, and one more goes out once it answered', async () => {
     const clock = new ManualClock(1_000_000);
     const queue = new JobQueue();
