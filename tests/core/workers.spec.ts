@@ -196,6 +196,89 @@ describe('LeasedWorker', () => {
     expect(seen).toEqual([true, true, false, true, true, true, false]);
   });
 
+  it('aborts a run once its lease deadline passes without a renewal landing', async () => {
+    vi.useFakeTimers();
+    const queue = new JobQueue();
+    queue.add('slow');
+    let run!: LeasedRun;
+    let finish!: () => void;
+    let renewals = 0;
+    const worker = workerOn(
+      queue,
+      async (_job, leased) => {
+        run = leased;
+        await new Promise<void>((resolve) => (finish = resolve));
+      },
+      {
+        leaseDuration: '90ms',
+        heartbeatInterval: '30ms',
+        renew: async () => {
+          renewals++;
+          throw new Error('connection reset');
+        },
+      },
+    );
+
+    const draining = worker.drain();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toBeDefined();
+      expect(run.leaseLost).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(89);
+      expect(run.leaseLost).toBe(false);
+      expect(run.signal.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(2);
+      expect(run.leaseLost).toBe(true);
+      expect(run.signal.aborted).toBe(true);
+      expect(run.signal.reason).toEqual(new Error('The lease was lost: another worker may run this item now.'));
+      expect(await run.renew()).toBe(false);
+      const sent = renewals;
+      await vi.advanceTimersByTimeAsync(90);
+      expect(renewals).toBe(sent);
+    } finally {
+      if (finish) {
+        finish();
+      }
+      await draining;
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a run whose renewal was in flight when its step blocked the event loop past the lease', async () => {
+    const queue = new JobQueue();
+    queue.add('render');
+    let asked = false;
+    let lost: boolean | undefined;
+    const worker = workerOn(
+      queue,
+      async (_job, run) => {
+        while (!asked) {
+          await turn();
+        }
+        const end = Date.now() + 260;
+        while (Date.now() < end);
+        await sleep(60);
+        lost = run.leaseLost;
+      },
+      {
+        leaseDuration: 200,
+        heartbeatInterval: 40,
+        renew: async (job, until) => {
+          asked = true;
+          await turn();
+          await turn();
+          return queue.renew(job, until);
+        },
+      },
+    );
+
+    await worker.drain();
+
+    expect(lost).toBe(false);
+  });
+
   it('renews an item one renewal at a time: what asks while one is held up waits, and one more goes out once it answered', async () => {
     const clock = new ManualClock(1_000_000);
     const queue = new JobQueue();
