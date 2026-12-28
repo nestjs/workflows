@@ -127,6 +127,67 @@ describe('leases', () => {
     expect(a.events.map((e) => e.type)).toEqual(['workflow-started']);
   });
 
+  it('aborts a step once its renewals fail past the lease deadline', async () => {
+    @Workflow('lease-expiry')
+    class LeaseExpiry {
+      constructor(
+        @Inject(World) private readonly world: World,
+        @Inject(Control) private readonly control: Control,
+      ) {}
+
+      async run(ctx: WorkflowContext) {
+        return ctx.step('wait-for-lease', async (s) => {
+          this.control.started.resolve();
+          await new Promise<void>((resolve) => s.signal.addEventListener('abort', () => resolve(), { once: true }));
+          this.world.record('after-abort', '');
+          s.signal.throwIfAborted();
+        });
+      }
+    }
+
+    const node = await start([LeaseExpiry], { worker: { leaseDuration: 200, heartbeatInterval: 40 } });
+    let renewals = 0;
+    vi.spyOn(node.store, 'renew').mockImplementation(async () => {
+      renewals++;
+      throw new Error('connection refused');
+    });
+    await node.client.start(LeaseExpiry, undefined, { id: 'lease-1' });
+    const running = node.worker.drain({ maxRounds: 1 });
+    await control.started.promise;
+    await running;
+
+    expect(renewals).toBeGreaterThan(0);
+    expect(world.ops()).toEqual(['after-abort']);
+    expect(await node.client.getStatus('lease-1')).toMatchObject({ status: 'running', runs: 1 });
+  });
+
+  it('keeps a run whose step blocked the event loop past the lease, while the store still holds it', async () => {
+    let runs = 0;
+    let aborted: boolean | undefined;
+
+    @Workflow('blocking')
+    class Blocking {
+      async run(ctx: WorkflowContext) {
+        return ctx.step('render', async (s) => {
+          runs++;
+          const end = Date.now() + 260;
+          while (Date.now() < end);
+          await sleep(20);
+          aborted = s.signal.aborted;
+          return 'done';
+        });
+      }
+    }
+
+    const node = await start([Blocking], { worker: { leaseDuration: 200, heartbeatInterval: 40 } });
+    await node.client.start(Blocking, undefined, { id: 'blocking-1' });
+    await node.worker.drain({ maxRounds: 1 });
+
+    expect(runs).toBe(1);
+    expect(aborted).toBe(false);
+    expect(await node.client.getStatus('blocking-1')).toMatchObject({ status: 'completed', runs: 1 });
+  });
+
   it('runs many instances across two polling workers, each step exactly once', async () => {
     @Workflow('two-steps')
     class TwoSteps {

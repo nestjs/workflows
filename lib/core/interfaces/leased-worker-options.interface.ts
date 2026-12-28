@@ -22,7 +22,8 @@ export interface LeaseRequest {
 
 /**
  * One claimed item's run, which `execute` receives: its `signal` aborts when the lease is lost (a renewal found it
- * gone) or the worker shuts down, and the worker renews its lease every `heartbeatInterval` until `execute` settles.
+ * gone, or the lease deadline passed without a renewal landing) or the worker shuts down, and the worker renews its
+ * lease every `heartbeatInterval` until `execute` settles.
  *
  * ```ts
  * execute: async (job, run) => {
@@ -42,11 +43,12 @@ export interface LeasedRun {
   readonly detached: boolean;
   /**
    * Renews the lease now, as the heartbeat does (a long step that proves it's alive): `false` once it's lost. A renewal
-   * that fails (the store is unreachable) keeps the lease, which the next heartbeat renews before it runs out. One
-   * renewal is in flight at a time: called while one is (a heartbeat's held up by the store), it waits for that one, then
-   * for one more that goes out as soon as it answered, or beside it once it went a heartbeat interval unanswered, and
-   * resolves with that one's answer. None goes once the lease was lost, the run ended or was detached, before the call
-   * or meanwhile: it then resolves `false` if the lease was lost, else `true`.
+   * that fails (the store is unreachable) keeps the lease until its deadline, which the next heartbeat renews before it
+   * passes; once it passes, the run's `signal` aborts and `leaseLost` becomes `true`. One renewal is in flight at a
+   * time: called while one is (a heartbeat's held up by the store), it waits for that one, then for one more that goes
+   * out as soon as it answered, or beside it once it went a heartbeat interval unanswered, and resolves with that one's
+   * answer. None goes once the lease was lost, the run ended or was detached, before the call or meanwhile: it then
+   * resolves `false` if the lease was lost, else `true`.
    */
   renew(): Promise<boolean>;
   /** Marks the lease lost, when a fenced write found it gone: aborts `signal` and stops renewing. */
